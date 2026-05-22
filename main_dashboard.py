@@ -23,7 +23,9 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-from PyQt5.QtCore import QObject, QSize, Qt, QThread, pyqtSignal
+
+from camera_manager import CameraLifecycle
+from PyQt5.QtCore import QObject, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QIcon, QImage, QPainter, QPixmap, QResizeEvent
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (
@@ -381,87 +383,8 @@ class CameraView(QLabel):
 
 
 # ---------------------------------------------------------------------------
-# 硬件 Worker：相机初始化 / 视频流 / 机械臂连接 / 状态轮询 / 运动执行
+# 硬件 Worker：机械臂连接 / 状态轮询 / 运动执行（相机见 camera_manager.py）
 # ---------------------------------------------------------------------------
-class RealSenseCamera:
-    """轻量 RealSense 封装，提供与项目其它 GUI 一致的 get_img/stop 接口。"""
-
-    def __init__(self, width: int = 640, height: int = 480, fps: int = 30) -> None:
-        import pyrealsense2 as rs
-
-        self._rs = rs
-        self._pipeline = rs.pipeline()
-        config = rs.config()
-        config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
-        config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-        self._profile = self._pipeline.start(config)
-        self._align = rs.align(rs.stream.color)
-        for _ in range(5):
-            self._pipeline.wait_for_frames()
-
-    def get_img(self) -> Tuple[np.ndarray, np.ndarray]:
-        frames = self._pipeline.wait_for_frames()
-        aligned = self._align.process(frames)
-        depth = np.asanyarray(aligned.get_depth_frame().get_data())
-        color = np.asanyarray(aligned.get_color_frame().get_data())
-        return depth, color
-
-    def stop(self) -> None:
-        self._pipeline.stop()
-
-
-class CameraInitWorker(QObject):
-    """后台初始化 RealSense，避免启动相机时卡住主界面。"""
-
-    init_done = pyqtSignal(bool, object)
-    error_occurred = pyqtSignal(str)
-    finished = pyqtSignal()
-
-    def __init__(self, width: int = 640, height: int = 480, fps: int = 30) -> None:
-        super().__init__()
-        self.width = width
-        self.height = height
-        self.fps = fps
-
-    def run(self) -> None:
-        try:
-            cam = RealSenseCamera(self.width, self.height, self.fps)
-            self.init_done.emit(True, cam)
-        except Exception as exc:
-            self.error_occurred.emit(str(exc))
-            self.init_done.emit(False, None)
-        finally:
-            self.finished.emit()
-
-
-class CameraStreamWorker(QObject):
-    """持续读取相机画面并发送到 UI。"""
-
-    frame_ready = pyqtSignal(object)
-    error_occurred = pyqtSignal(str)
-    finished = pyqtSignal()
-
-    def __init__(self, camera: RealSenseCamera) -> None:
-        super().__init__()
-        self.camera = camera
-        self._running = False
-
-    def run(self) -> None:
-        self._running = True
-        while self._running:
-            try:
-                _, color = self.camera.get_img()
-                self.frame_ready.emit(color)
-            except Exception as exc:
-                self.error_occurred.emit(str(exc))
-                time.sleep(0.2)
-            time.sleep(0.03)
-        self.finished.emit()
-
-    def stop(self) -> None:
-        self._running = False
-
-
 class RobotConnectWorker(QObject):
     """连接 RealMan 机械臂并初始化夹爪。"""
 
@@ -695,9 +618,12 @@ class MainDashboard(QMainWindow):
 
         # 子进程句柄：避免重复启动外部 GUI
         self._sub_procs: Dict[str, subprocess.Popen] = {}
+        # 占用 RealSense 的子界面（主界面须先释放相机）
+        self._sub_tags_using_camera: set[str] = set()
+        self._sub_proc_timer: Optional[QTimer] = None
         self._robot: Optional[Any] = None
         self._gripper: Optional[Any] = None
-        self._camera: Optional[RealSenseCamera] = None
+        self._camera_lifecycle = CameraLifecycle(self)
         self._robot_connected = False
         self._target_mode = "joint"  # joint / pose：用户最后一次编辑的目标类型
         self._manual_override = False  # 用户编辑后暂停用实时状态覆盖目标输入
@@ -709,10 +635,6 @@ class MainDashboard(QMainWindow):
         self._robot_state_worker: Optional[RobotStateWorker] = None
         self._cmd_thread: Optional[QThread] = None
         self._gripper_thread: Optional[QThread] = None
-        self._camera_init_thread: Optional[QThread] = None
-        self._camera_stream_thread: Optional[QThread] = None
-        self._camera_stream_worker: Optional[CameraStreamWorker] = None
-
         self._build_ui()
         self._wire_signals()
 
@@ -910,6 +832,12 @@ class MainDashboard(QMainWindow):
 
         # 相机帧信号 → CameraView
         self.camera_frame_received.connect(self.camera_view.update_frame)
+        self._camera_lifecycle.frame_ready.connect(self.update_camera_frame)
+        self._camera_lifecycle.error_occurred.connect(
+            lambda m: self.append_log(f"相机: {m}", "ERROR"))
+        self._camera_lifecycle.preview_stopped.connect(self.camera_view.clear_frame)
+        self._camera_lifecycle.preview_started.connect(
+            lambda: self.append_log("实时相机启动成功", level="INFO"))
 
     # ─────────────────────────── 日志接口 ───────────────────────────
     def append_log(self, message: str, level: str = "INFO") -> None:
@@ -926,41 +854,25 @@ class MainDashboard(QMainWindow):
 
     # ─────────────────────────── 硬件：相机 ───────────────────────────
     def _start_camera(self) -> None:
-        """启动右下角 RealSense 实时图像。
-
-        示教器类界面需要持续反馈现场画面；这里在主窗口启动后自动初始化相机，
-        初始化失败时保留 Camera View 占位，并把错误写入日志。
-        """
-        if self._camera is not None or (
-            self._camera_init_thread is not None and self._camera_init_thread.isRunning()
-        ):
+        """启动右下角 RealSense 实时图像（有子界面占用相机时不启动）。"""
+        if self._sub_tags_using_camera:
+            return
+        if self._camera_lifecycle.is_busy:
             return
         self.append_log("正在启动实时相机预览...", level="INFO")
-        self._camera_init_thread = QThread(self)
-        worker = CameraInitWorker(640, 480, 30)
-        worker.moveToThread(self._camera_init_thread)
-        self._camera_init_thread.started.connect(worker.run)
-        worker.init_done.connect(self._on_camera_init_done)
-        worker.error_occurred.connect(lambda m: self.append_log(f"相机启动失败: {m}", "ERROR"))
-        worker.finished.connect(self._camera_init_thread.quit)
-        self._camera_init_worker = worker
-        self._camera_init_thread.start()
+        self._camera_lifecycle.start_preview(640, 480, 30)
 
-    def _on_camera_init_done(self, ok: bool, camera: object) -> None:
-        if not ok or camera is None:
-            self.append_log("实时相机未启动，保持占位画面", level="WARN")
-            return
-        self._camera = camera
-        self.append_log("实时相机启动成功", level="INFO")
-        self._camera_stream_thread = QThread(self)
-        worker = CameraStreamWorker(self._camera)
-        worker.moveToThread(self._camera_stream_thread)
-        self._camera_stream_thread.started.connect(worker.run)
-        worker.frame_ready.connect(self.update_camera_frame)
-        worker.error_occurred.connect(lambda m: self.append_log(f"相机取流错误: {m}", "ERROR"))
-        worker.finished.connect(self._camera_stream_thread.quit)
-        self._camera_stream_worker = worker
-        self._camera_stream_thread.start()
+    def _stop_camera(self) -> bool:
+        """释放相机供子界面或其它进程使用。"""
+        if not self._camera_lifecycle.is_active and not self._camera_lifecycle.is_busy:
+            return True
+        self.append_log("正在释放相机资源...", level="INFO")
+        ok = self._camera_lifecycle.stop_preview()
+        if ok:
+            self.append_log("相机已释放", level="INFO")
+        else:
+            self.append_log("相机释放未完全成功，子界面可能仍无法打开设备", level="WARN")
+        return ok
 
     # ─────────────────────────── 硬件：机械臂连接与状态 ───────────────────────────
     def _on_connect_clicked(self) -> None:
@@ -1136,6 +1048,7 @@ class MainDashboard(QMainWindow):
             tag="calibration",
             script_name="calibration_gui.py",
             label="手眼标定",
+            needs_camera=True,
         )
 
     def on_btn_labeling_clicked(self) -> None:
@@ -1145,6 +1058,7 @@ class MainDashboard(QMainWindow):
             tag="labeling",
             script_name="labeling_gui.py",
             label="抓取标签",
+            needs_camera=False,
         )
 
     def on_btn_grasp_clicked(self) -> None:
@@ -1154,6 +1068,7 @@ class MainDashboard(QMainWindow):
             tag="grasp",
             script_name="grasp_gui_v2.py",
             label="物流场景抓取",
+            needs_camera=True,
         )
 
     def on_btn_semantic_clicked(self) -> None:
@@ -1261,13 +1176,34 @@ class MainDashboard(QMainWindow):
         self._gripper_thread.start()
 
     # ─────────────────────────── 子界面进程管理 ───────────────────────────
-    def _launch_subprocess(self, tag: str, script_name: str, label: str) -> None:
-        """启动指定脚本作为独立进程，避免 Qt 事件循环冲突。"""
+    def _launch_subprocess(
+        self,
+        tag: str,
+        script_name: str,
+        label: str,
+        *,
+        needs_camera: bool = False,
+    ) -> None:
+        """启动指定脚本作为独立进程，避免 Qt 事件循环冲突。
+
+        needs_camera=True 时：先释放主界面相机，子进程退出后再自动恢复预览。
+        """
         proc = self._sub_procs.get(tag)
         if proc is not None and proc.poll() is None:
             self.append_log(
                 f"[{label}] 已在运行 (PID={proc.pid})，请先关闭旧窗口", level="WARN")
             return
+
+        if needs_camera:
+            for other in self._sub_tags_using_camera:
+                other_proc = self._sub_procs.get(other)
+                if other_proc is not None and other_proc.poll() is None:
+                    self.append_log(
+                        f"[{label}] 无法启动：相机正被 [{other}] 占用，请先关闭该窗口",
+                        level="WARN",
+                    )
+                    return
+            self._stop_camera()
 
         script_path = os.path.join(PROJECT_DIR, script_name)
         if not os.path.exists(script_path):
@@ -1282,10 +1218,38 @@ class MainDashboard(QMainWindow):
             )
         except Exception as exc:
             self.append_log(f"[{label}] 启动异常：{exc}", level="ERROR")
+            if needs_camera:
+                self._start_camera()
             return
 
         self._sub_procs[tag] = new_proc
+        if needs_camera:
+            self._sub_tags_using_camera.add(tag)
+            self._ensure_subprocess_watch_timer()
         self.append_log(f"[{label}] 已启动 (PID={new_proc.pid})", level="INFO")
+
+    def _ensure_subprocess_watch_timer(self) -> None:
+        if self._sub_proc_timer is not None:
+            return
+        self._sub_proc_timer = QTimer(self)
+        self._sub_proc_timer.setInterval(500)
+        self._sub_proc_timer.timeout.connect(self._poll_subprocesses)
+        self._sub_proc_timer.start()
+
+    def _poll_subprocesses(self) -> None:
+        """子进程退出后，若无其它界面占用相机则恢复主界面预览。"""
+        ended = []
+        for tag in list(self._sub_tags_using_camera):
+            proc = self._sub_procs.get(tag)
+            if proc is None or proc.poll() is not None:
+                ended.append(tag)
+        for tag in ended:
+            self._sub_tags_using_camera.discard(tag)
+            self.append_log(f"子界面 [{tag}] 已退出，检查是否恢复主界面相机", level="INFO")
+        if not self._sub_tags_using_camera:
+            self._start_camera()
+        if not self._sub_tags_using_camera and self._sub_proc_timer is not None:
+            self._sub_proc_timer.stop()
 
     # ─────────────────────────── 对外公开接口 ───────────────────────────
     def update_camera_frame(self, bgr_image: np.ndarray) -> None:
@@ -1298,16 +1262,9 @@ class MainDashboard(QMainWindow):
     # ─────────────────────────── 关闭事件 ───────────────────────────
     def closeEvent(self, event) -> None:  # noqa: N802
         self._stop_robot_state_polling()
-        if self._camera_stream_worker is not None:
-            self._camera_stream_worker.stop()
-        if self._camera_stream_thread is not None:
-            self._camera_stream_thread.quit()
-            self._camera_stream_thread.wait(1500)
-        if self._camera is not None:
-            try:
-                self._camera.stop()
-            except Exception as exc:
-                self.append_log(f"相机关闭异常: {exc}", level="WARN")
+        if self._sub_proc_timer is not None:
+            self._sub_proc_timer.stop()
+        self._stop_camera()
         if self._robot_connected:
             self._on_disconnect_clicked()
 

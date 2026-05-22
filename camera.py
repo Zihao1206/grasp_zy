@@ -9,8 +9,13 @@ import datetime
 import os
 
 
+def _device_busy_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(k in msg for k in ("busy", "occupied", "resource", "in use"))
+
+
 class RS():
-    def __init__(self, width, height):
+    def __init__(self, width, height, open_retries: int = 5, open_retry_delay_s: float = 0.5):
         self.width = width
         self.height = height
         self.pipeline = rs.pipeline()
@@ -19,7 +24,20 @@ class RS():
         self.config.enable_stream(rs.stream.depth, self.width, self.height, rs.format.z16, 30)
         self.config.enable_stream(rs.stream.color, self.width, self.height, rs.format.bgr8, 30)
 
-        self.profile = self.pipeline.start(self.config)
+        last_exc = None
+        for attempt in range(max(1, open_retries)):
+            try:
+                self.profile = self.pipeline.start(self.config)
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < open_retries and _device_busy_error(exc):
+                    time.sleep(open_retry_delay_s)
+                    continue
+                raise
+        else:
+            if last_exc is not None:
+                raise last_exc
         self.intr = self.profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
 
         self.depth_scale = self.profile.get_device().first_depth_sensor().get_depth_scale()
@@ -80,7 +98,10 @@ class RS():
         return float(vtx[central_point][0]), float(vtx[central_point][1]), float(vtx[central_point][2])
 
     def stop(self):
-        self.pipeline.stop()
+        try:
+            self.pipeline.stop()
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':

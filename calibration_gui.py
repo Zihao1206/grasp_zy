@@ -245,12 +245,27 @@ class CameraInitWorker(QObject):
                 self.init_done.emit(True, cam)
                 return
             import pyrealsense2 as rs
+            import time as _time
             pipeline = rs.pipeline()
             config = rs.config()
             rs_fmt = rs.format.bgr8 if self.fmt == "BGR8" else rs.format.rgb8
             config.enable_stream(rs.stream.depth, self.width, self.height, rs.format.z16, self.fps)
             config.enable_stream(rs.stream.color, self.width, self.height, rs_fmt, self.fps)
-            profile = pipeline.start(config)
+            profile = None
+            last_exc = None
+            for attempt in range(5):
+                try:
+                    profile = pipeline.start(config)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if attempt < 4 and any(k in msg for k in ("busy", "occupied", "resource")):
+                        _time.sleep(0.5)
+                        continue
+                    raise
+            if profile is None and last_exc is not None:
+                raise last_exc
             align = rs.align(rs.stream.color)
             for _ in range(5):
                 pipeline.wait_for_frames()
