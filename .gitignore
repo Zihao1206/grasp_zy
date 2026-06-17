@@ -137,7 +137,7 @@ temp/
 web-log/
 
 # Test directories
-test_*/
+test_*
 
 *.tar.gz
 *.tar
