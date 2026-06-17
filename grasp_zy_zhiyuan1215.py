@@ -111,6 +111,39 @@ class Grasp:
         if "100D4" in str(tag) or "collision" in str(tag).lower() or "碰撞" in str(tag):
             raise CollisionDetected(f"碰撞检测到: {tag}")
         raise RuntimeError(f"MoveJ失败: {tag}")
+
+    def _check_empty_grasp(self, force_threshold=50, position_threshold=100):
+        """检测是否空抓"""
+        try:
+            tag, state = self.robot.rm_get_gripper_state()
+            if tag != 0:
+                print(f"⚠ 读取夹爪状态失败: {tag}，默认视为空抓")
+                return True
+
+            mode = state.get('mode', -1)
+            actpos = state.get('actpos', 0)
+            current_force = state.get('current_force', 0)
+
+            print(f"夹爪状态: mode={mode}, actpos={actpos}, current_force={current_force}g")
+
+            if mode == 1:
+                print("判定: 夹爪完全张开(mode=1) -> 空抓")
+                return True
+
+            if actpos > position_threshold:
+                print(f"判定: 开口度过大(actpos={actpos} > {position_threshold}) -> 空抓")
+                return True
+
+            if current_force < force_threshold:
+                print(f"判定: 夹持力过小(force={current_force}g < {force_threshold}g) -> 空抓")
+                return True
+
+            print(f"判定: 抓取成功(actpos={actpos}, force={current_force}g)")
+            return False
+
+        except Exception as e:
+            print(f"⚠ 空抓检测异常: {e}，默认视为空抓")
+            return True
         
     def _recover_from_collision(self):
         """碰撞恢复函数：停止、清除错误、回安全位"""
@@ -564,6 +597,16 @@ class Grasp:
                     print("闭合夹爪抓取...")
                     self.gripper.gripper_position(0)
                     time.sleep(1)
+
+                    is_empty_grasp = self._check_empty_grasp()
+                    if is_empty_grasp:
+                        print("✗ 检测到空抓！放弃本次抓取，返回初始位置...")
+                        self._movej_safe(self.mid_pose1, self.robot_speed)
+                        _check()
+                        self._movej_safe(self.lift2init_pose, self.robot_speed)
+                        _check()
+                        self._movej_safe(self.init_pose, self.robot_speed)
+                        return False
                     
                     print("返回上方安全位置...")
                     self._movej_safe(up_to_grasp_joint[0:6], self.robot_speed)
@@ -646,7 +689,6 @@ if __name__ == '__main__':
     # grasp.obj_grasp(label=config.type,vis=True)
     grasp.obj_grasp(label='daikon',vis=True)
     # 'terminal', 'limit', 'voltage', 'soap', 'banana', 'carrot', 'daikon', 'relay'
-
 
 
 
