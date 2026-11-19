@@ -626,15 +626,6 @@ class Grasp:
                     self.gripper.gripper_position(0)
                     time.sleep(1)
                     
-                    # --- 空抓判定 ---
-                    is_empty_grasp = self._check_empty_grasp()
-                    if is_empty_grasp:
-                        print("✗ 检测到空抓！放弃本次抓取，返回初始位置...")
-                        self._movej_safe(self.mid_pose1, self.robot_speed)
-                        self._movej_safe(self.lift2init_pose, self.robot_speed)
-                        self._movej_safe(self.init_pose, self.robot_speed)
-                        return False
-                    
                     # 返回上方安全位置
                     print("返回上方安全位置...")
                     self._movej_safe(up_to_grasp_joint[0:6], self.robot_speed)
@@ -646,6 +637,13 @@ class Grasp:
                     # 返回初始位置
                     print("返回初始位置...")
                     self._movej_safe(self.lift2init_pose, self.robot_speed)
+                    
+                    # --- 空抓/中途掉落判定（提起完成后再检查，可发现提升过程中掉落）---
+                    is_empty_grasp = self._check_empty_grasp()
+                    if is_empty_grasp:
+                        print("✗ 检测到空抓或中途掉落！放弃本次抓取，返回初始位置...")
+                        self._movej_safe(self.init_pose, self.robot_speed)
+                        return False
 
                     # self.robot.rm_set_collision_state(4)
 
